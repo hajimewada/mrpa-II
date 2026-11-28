@@ -93,6 +93,11 @@ class SupportConfig:
             self.absolute_floor,
         )
 
+        if self.absolute_floor < 0.0:
+            raise ValueError(
+                "absolute_floor must be >= 0"
+            )
+
         if self.maximum_radius_frames < 0:
             raise ValueError(
                 "maximum_radius_frames must be >= 0"
@@ -1831,3 +1836,505 @@ def _validate_boundary_seed_clusters(
 
     if actual_seed_indices != expected_seed_indices:
         raise
+
+
+# Task 9.1.12: Support threshold calculation
+# Append this block to analysis/unit/boundary_region.py.
+# dataclass and isfinite are already imported by that module.
+
+
+@dataclass(frozen=True, slots=True)
+class SupportThreshold:
+    """Resolved temporal-support threshold for one Boundary seed."""
+
+    peak_strength: float
+    relative_level: float
+    relative_threshold: float
+    absolute_floor: float
+    threshold: float
+    floor_applied: bool
+
+    def __post_init__(self) -> None:
+        for name, value in (
+            ("peak_strength", self.peak_strength),
+            ("relative_level", self.relative_level),
+            ("relative_threshold", self.relative_threshold),
+            ("absolute_floor", self.absolute_floor),
+            ("threshold", self.threshold),
+        ):
+            _require_finite(name, value)
+
+        if self.peak_strength < 0.0:
+            raise ValueError("peak_strength must be >= 0")
+        _require_probability("relative_level", self.relative_level)
+        if self.absolute_floor < 0.0:
+            raise ValueError("absolute_floor must be >= 0")
+
+        expected_relative = self.peak_strength * self.relative_level
+        if not np.isclose(
+            self.relative_threshold,
+            expected_relative,
+            rtol=0.0,
+            atol=1.0e-15,
+        ):
+            raise ValueError(
+                "relative_threshold does not equal "
+                "peak_strength * relative_level"
+            )
+
+        expected_threshold = max(
+            self.relative_threshold,
+            self.absolute_floor,
+        )
+        if not np.isclose(
+            self.threshold,
+            expected_threshold,
+            rtol=0.0,
+            atol=1.0e-15,
+        ):
+            raise ValueError(
+                "threshold does not equal max(relative_threshold, "
+                "absolute_floor)"
+            )
+
+        expected_floor_applied = (
+            self.absolute_floor > self.relative_threshold
+        )
+        if self.floor_applied != expected_floor_applied:
+            raise ValueError("floor_applied is inconsistent")
+
+        if self.threshold > self.peak_strength:
+            raise ValueError(
+                "support threshold exceeds peak strength"
+            )
+
+
+def calculate_support_threshold(
+    peak_strength: float,
+    *,
+    relative_level: float,
+    absolute_floor: float,
+) -> SupportThreshold:
+    """Resolve max(peak_strength * relative_level, absolute_floor)."""
+
+    for name, value in (
+        ("peak_strength", peak_strength),
+        ("relative_level", relative_level),
+        ("absolute_floor", absolute_floor),
+    ):
+        if isinstance(value, (bool, np.bool_)) or not isinstance(
+            value,
+            (int, float, np.integer, np.floating),
+        ):
+            raise TypeError(f"{name} must be a real number")
+        _require_finite(name, float(value))
+
+    peak = float(peak_strength)
+    level = float(relative_level)
+    floor = float(absolute_floor)
+
+    if peak < 0.0:
+        raise ValueError("peak_strength must be >= 0")
+    _require_probability("relative_level", level)
+    if floor < 0.0:
+        raise ValueError("absolute_floor must be >= 0")
+
+    relative_threshold = peak * level
+    threshold = max(relative_threshold, floor)
+
+    if threshold > peak:
+        raise ValueError(
+            "Support threshold exceeds peak strength: "
+            f"peak_strength={peak}, relative_level={level}, "
+            f"absolute_floor={floor}, threshold={threshold}"
+        )
+
+    return SupportThreshold(
+        peak_strength=peak,
+        relative_level=level,
+        relative_threshold=relative_threshold,
+        absolute_floor=floor,
+        threshold=threshold,
+        floor_applied=floor > relative_threshold,
+    )
+
+
+# Task 9.1.13: left/right temporal-support search
+# Append this block to analysis/unit/boundary_region.py.
+
+
+@dataclass(frozen=True, slots=True)
+class TemporalSupport:
+    """Half-open temporal support found around one seed peak."""
+
+    frame_count: int
+    peak_frame: int
+    threshold: float
+    start_frame: int
+    end_frame: int
+    left_radius_used: int
+    right_radius_used: int
+    clipped_at_left_radius: bool
+    clipped_at_right_radius: bool
+    touched_utterance_start: bool
+    touched_utterance_end: bool
+
+    def __post_init__(self) -> None:
+        if self.frame_count <= 0:
+            raise ValueError("frame_count must be > 0")
+        if self.peak_frame < 0:
+            raise ValueError("peak_frame must be >= 0")
+        _require_finite("threshold", self.threshold)
+        if self.threshold < 0.0:
+            raise ValueError("threshold must be >= 0")
+
+        _require_half_open_interval(
+            self.start_frame,
+            self.end_frame,
+        )
+        if self.end_frame > self.frame_count:
+            raise ValueError("temporal support exceeds frame_count")
+
+        if not self.start_frame <= self.peak_frame < self.end_frame:
+            raise ValueError("peak_frame must be inside temporal support")
+
+        if self.left_radius_used != self.peak_frame - self.start_frame:
+            raise ValueError("left_radius_used is inconsistent")
+
+        if self.right_radius_used != self.end_frame - self.peak_frame - 1:
+            raise ValueError("right_radius_used is inconsistent")
+
+        if self.left_radius_used < 0 or self.right_radius_used < 0:
+            raise ValueError("support radii must be >= 0")
+
+        if self.touched_utterance_start != (self.start_frame == 0):
+            raise ValueError("touched_utterance_start is inconsistent")
+        if self.touched_utterance_end != (
+            self.end_frame == self.frame_count
+        ):
+            raise ValueError("touched_utterance_end is inconsistent")
+
+
+def find_temporal_support(
+    boundary_strength: FloatArray,
+    *,
+    peak_frame: int,
+    threshold: float,
+    maximum_radius_frames: int,
+) -> TemporalSupport:
+    """Find a contiguous threshold-supported interval around a seed peak.
+
+    Starting at ``peak_frame``, exploration proceeds independently to the
+    left and right. A neighboring frame is included only when:
+
+    - it is inside the utterance,
+    - its distance from the peak does not exceed
+      ``maximum_radius_frames``, and
+    - ``boundary_strength[frame] >= threshold``.
+
+    The returned support is a half-open interval ``[start_frame, end_frame)``.
+    A single below-threshold frame stops exploration in that direction.
+    """
+
+    strength = _require_float64_vector(
+        "boundary_strength",
+        boundary_strength,
+    )
+
+    if strength.size == 0:
+        raise ValueError("boundary_strength cannot be empty")
+
+    _require_finite_array("boundary_strength", strength)
+
+    if np.any(strength < 0.0):
+        raise ValueError("boundary_strength must be nonnegative")
+
+    if isinstance(peak_frame, (bool, np.bool_)) or not isinstance(
+        peak_frame,
+        (int, np.integer),
+    ):
+        raise TypeError("peak_frame must be an integer")
+
+    peak = int(peak_frame)
+    if not 0 <= peak < strength.size:
+        raise ValueError(
+            "peak_frame is outside boundary_strength: "
+            f"peak_frame={peak}, frame_count={strength.size}"
+        )
+
+    if isinstance(maximum_radius_frames, (bool, np.bool_)) or not isinstance(
+        maximum_radius_frames,
+        (int, np.integer),
+    ):
+        raise TypeError("maximum_radius_frames must be an integer")
+
+    maximum_radius = int(maximum_radius_frames)
+    if maximum_radius < 0:
+        raise ValueError("maximum_radius_frames must be >= 0")
+
+    if isinstance(threshold, (bool, np.bool_)) or not isinstance(
+        threshold,
+        (int, float, np.integer, np.floating),
+    ):
+        raise TypeError("threshold must be a real number")
+
+    resolved_threshold = float(threshold)
+    _require_finite("threshold", resolved_threshold)
+    if resolved_threshold < 0.0:
+        raise ValueError("threshold must be >= 0")
+
+    peak_strength = float(strength[peak])
+    if peak_strength < resolved_threshold:
+        raise ValueError(
+            "peak frame does not satisfy support threshold: "
+            f"strength={peak_strength}, threshold={resolved_threshold}"
+        )
+
+    start = peak
+    left_steps = 0
+    while left_steps < maximum_radius and start > 0:
+        candidate = start - 1
+        if float(strength[candidate]) < resolved_threshold:
+            break
+        start = candidate
+        left_steps += 1
+
+    end_inclusive = peak
+    right_steps = 0
+    last_frame = int(strength.size - 1)
+    while right_steps < maximum_radius and end_inclusive < last_frame:
+        candidate = end_inclusive + 1
+        if float(strength[candidate]) < resolved_threshold:
+            break
+        end_inclusive = candidate
+        right_steps += 1
+
+    end = end_inclusive + 1
+
+    left_radius_limit_reached = (
+        left_steps == maximum_radius
+        and start > 0
+        and float(strength[start - 1]) >= resolved_threshold
+    )
+    right_radius_limit_reached = (
+        right_steps == maximum_radius
+        and end_inclusive < last_frame
+        and float(strength[end_inclusive + 1]) >= resolved_threshold
+    )
+
+    return TemporalSupport(
+        frame_count=int(strength.size),
+        peak_frame=peak,
+        threshold=resolved_threshold,
+        start_frame=start,
+        end_frame=end,
+        left_radius_used=left_steps,
+        right_radius_used=right_steps,
+        clipped_at_left_radius=left_radius_limit_reached,
+        clipped_at_right_radius=right_radius_limit_reached,
+        touched_utterance_start=start == 0,
+        touched_utterance_end=end == strength.size,
+    )
+
+
+#9.1.14
+# Task 9.1.14: plateau detection and InitialBoundaryRegion construction
+# Append this block to analysis/unit/boundary_region.py.
+
+
+def find_representative_plateau(
+    boundary_strength: FloatArray,
+    *,
+    representative_frame: int,
+    representative_strength: float,
+) -> tuple[int, int, float]:
+    """Find the maximal equal-valued plateau containing a representative.
+
+    Equality is exact in schema version 1 because representative_strength is
+    required to originate from the same boundary_strength array.
+    """
+
+    strength = _require_float64_vector(
+        "boundary_strength",
+        boundary_strength,
+    )
+    if strength.size == 0:
+        raise ValueError("boundary_strength cannot be empty")
+    _require_finite_array("boundary_strength", strength)
+
+    if isinstance(representative_frame, (bool, np.bool_)) or not isinstance(
+        representative_frame,
+        (int, np.integer),
+    ):
+        raise TypeError("representative_frame must be an integer")
+
+    frame = int(representative_frame)
+    if not 0 <= frame < strength.size:
+        raise ValueError(
+            "representative_frame is outside boundary_strength: "
+            f"frame={frame}, frame_count={strength.size}"
+        )
+
+    if isinstance(representative_strength, (bool, np.bool_)) or not isinstance(
+        representative_strength,
+        (int, float, np.integer, np.floating),
+    ):
+        raise TypeError("representative_strength must be a real number")
+
+    value = float(representative_strength)
+    _require_finite("representative_strength", value)
+
+    actual = float(strength[frame])
+    if actual != value:
+        raise ValueError(
+            "representative_strength does not match boundary_strength at "
+            f"representative_frame: stored={value!r}, actual={actual!r}"
+        )
+
+    start = frame
+    while start > 0 and float(strength[start - 1]) == value:
+        start -= 1
+
+    end = frame + 1
+    while end < strength.size and float(strength[end]) == value:
+        end += 1
+
+    center = (start + end - 1) / 2.0
+    return start, end, center
+
+
+def build_initial_boundary_region(
+    boundary_strength: FloatArray,
+    *,
+    seed: BoundarySeedCluster,
+    temporal_support: TemporalSupport,
+    initial_region_index: int,
+) -> InitialBoundaryRegion:
+    """Build one InitialBoundaryRegion from a seed and temporal support."""
+
+    strength = _require_float64_vector(
+        "boundary_strength",
+        boundary_strength,
+    )
+    if strength.size == 0:
+        raise ValueError("boundary_strength cannot be empty")
+    _require_finite_array("boundary_strength", strength)
+
+    if isinstance(initial_region_index, (bool, np.bool_)) or not isinstance(
+        initial_region_index,
+        (int, np.integer),
+    ):
+        raise TypeError("initial_region_index must be an integer")
+    region_index = int(initial_region_index)
+    if region_index < 0:
+        raise ValueError("initial_region_index must be >= 0")
+
+    if temporal_support.frame_count != strength.size:
+        raise ValueError(
+            "TemporalSupport frame count mismatch: "
+            f"support={temporal_support.frame_count}, "
+            f"boundary_strength={strength.size}"
+        )
+
+    if seed.peak_frame != temporal_support.peak_frame:
+        raise ValueError(
+            "Seed peak and TemporalSupport peak differ: "
+            f"seed={seed.peak_frame}, "
+            f"support={temporal_support.peak_frame}"
+        )
+
+    if not 0 <= seed.first_frame <= seed.last_frame < strength.size:
+        raise ValueError("Seed member envelope is outside boundary_strength")
+
+    if np.any(seed.member_frame_indices >= strength.size):
+        raise ValueError("Seed member frame is outside boundary_strength")
+
+    actual_peak_strength = float(strength[seed.peak_frame])
+    if actual_peak_strength != seed.peak_strength:
+        raise ValueError(
+            "Seed peak strength does not match boundary_strength: "
+            f"seed={seed.peak_strength!r}, actual={actual_peak_strength!r}"
+        )
+
+    plateau_start, plateau_end, plateau_center = (
+        find_representative_plateau(
+            strength,
+            representative_frame=seed.peak_frame,
+            representative_strength=seed.peak_strength,
+        )
+    )
+
+    support_start = min(
+        temporal_support.start_frame,
+        seed.first_frame,
+        plateau_start,
+    )
+    support_end = max(
+        temporal_support.end_frame,
+        seed.last_frame + 1,
+        plateau_end,
+    )
+
+    if support_end > strength.size:
+        raise ValueError("Initial Region support exceeds frame count")
+
+    region = InitialBoundaryRegion(
+        initial_region_index=region_index,
+        seed_index=seed.seed_index,
+        support_start_frame=support_start,
+        support_end_frame=support_end,
+        representative_frame=seed.peak_frame,
+        representative_strength=seed.peak_strength,
+        plateau_start_frame=plateau_start,
+        plateau_end_frame=plateau_end,
+        plateau_center_frame=plateau_center,
+    )
+
+    members = seed.member_frame_indices
+    if np.any(members < region.support_start_frame) or np.any(
+        members >= region.support_end_frame
+    ):
+        raise RuntimeError("Initial Region does not contain every seed member")
+
+    return region
+
+
+def build_initial_boundary_regions(
+    boundary_strength: FloatArray,
+    *,
+    seeds: tuple[BoundarySeedCluster, ...],
+    temporal_supports: tuple[TemporalSupport, ...],
+) -> tuple[InitialBoundaryRegion, ...]:
+    """Build ordered InitialBoundaryRegions for aligned seeds/supports."""
+
+    if len(seeds) != len(temporal_supports):
+        raise ValueError(
+            "seeds and temporal_supports must have equal lengths: "
+            f"{len(seeds)} != {len(temporal_supports)}"
+        )
+
+    regions = tuple(
+        build_initial_boundary_region(
+            boundary_strength,
+            seed=seed,
+            temporal_support=temporal_support,
+            initial_region_index=index,
+        )
+        for index, (seed, temporal_support) in enumerate(
+            zip(seeds, temporal_supports, strict=True)
+        )
+    )
+
+    for expected_index, (seed, region) in enumerate(
+        zip(seeds, regions, strict=True)
+    ):
+        if seed.seed_index != expected_index:
+            raise ValueError("Seed indices must be contiguous from zero")
+        if region.initial_region_index != expected_index:
+            raise RuntimeError("Initial Region index is inconsistent")
+        if region.seed_index != seed.seed_index:
+            raise RuntimeError("Initial Region seed index is inconsistent")
+
+    return regions
+
+
