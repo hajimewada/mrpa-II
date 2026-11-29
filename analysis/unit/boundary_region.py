@@ -2338,3 +2338,809 @@ def build_initial_boundary_regions(
     return regions
 
 
+#9.1.15
+@dataclass(frozen=True, slots=True)
+class RobustScaleNormalization:
+    """Scale-wise median/MAD normalization result."""
+
+    magnitude_median: FloatArray
+    magnitude_mad: FloatArray
+    normalized_magnitude: FloatArray
+    valid_scale_mask: BoolArray
+    zero_mad_mask: BoolArray
+
+
+def normalize_scale_magnitude_robustly(
+    magnitude: FloatArray,
+    normalization: str = "median_mad",
+    zero_mad_policy: str = "zero_activity",
+) -> RobustScaleNormalization:
+    """Normalize magnitude independently along each scale.
+
+    The input layout is scale x frame. Each scale row is normalized
+    over its frame axis using its temporal median and raw median
+    absolute deviation.
+
+    The Gaussian consistency factor 1.4826 is not applied. Scales
+    whose raw MAD is exactly zero are treated as zero activity.
+    """
+    _validate_scale_magnitude_normalization_input(
+        magnitude,
+        normalization,
+        zero_mad_policy,
+    )
+
+    magnitude_median = np.asarray(
+        np.median(
+            magnitude,
+            axis=1,
+        ),
+        dtype=np.float64,
+    )
+
+    centered_magnitude = np.asarray(
+        magnitude - magnitude_median[:, None],
+        dtype=np.float64,
+    )
+
+    absolute_deviation = np.asarray(
+        np.abs(centered_magnitude),
+        dtype=np.float64,
+    )
+
+    magnitude_mad = np.asarray(
+        np.median(
+            absolute_deviation,
+            axis=1,
+        ),
+        dtype=np.float64,
+    )
+
+    zero_mad_mask = np.asarray(
+        magnitude_mad == 0.0,
+        dtype=np.bool_,
+    )
+
+    valid_scale_mask = np.asarray(
+        np.logical_not(zero_mad_mask),
+        dtype=np.bool_,
+    )
+
+    normalized_magnitude = np.zeros(
+        magnitude.shape,
+        dtype=np.float64,
+    )
+
+    np.divide(
+        centered_magnitude,
+        magnitude_mad[:, None],
+        out=normalized_magnitude,
+        where=valid_scale_mask[:, None],
+    )
+
+    result = RobustScaleNormalization(
+        magnitude_median=magnitude_median,
+        magnitude_mad=magnitude_mad,
+        normalized_magnitude=normalized_magnitude,
+        valid_scale_mask=valid_scale_mask,
+        zero_mad_mask=zero_mad_mask,
+    )
+
+    _validate_robust_scale_normalization_result(
+        magnitude,
+        result,
+    )
+
+    return result
+
+
+def _validate_scale_magnitude_normalization_input(
+    magnitude: FloatArray,
+    normalization: str,
+    zero_mad_policy: str,
+) -> None:
+    """Validate Task 9.1.15 input values."""
+    if normalization != "median_mad":
+        raise ValueError(
+            "normalization must be 'median_mad'; "
+            f"got {normalization!r}"
+        )
+
+    if zero_mad_policy != "zero_activity":
+        raise ValueError(
+            "zero_mad_policy must be 'zero_activity'; "
+            f"got {zero_mad_policy!r}"
+        )
+
+    if not isinstance(magnitude, np.ndarray):
+        raise TypeError(
+            "magnitude must be a numpy.ndarray; "
+            f"got {type(magnitude).__name__}"
+        )
+
+    if magnitude.dtype != np.dtype(np.float64):
+        raise TypeError(
+            "magnitude dtype must be float64; "
+            f"got {magnitude.dtype}"
+        )
+
+    if magnitude.ndim != 2:
+        raise ValueError(
+            "magnitude must have shape "
+            "(scale_count, frame_count); "
+            f"got {magnitude.shape}"
+        )
+
+    scale_count, frame_count = magnitude.shape
+
+    if scale_count == 0:
+        raise ValueError(
+            "magnitude must contain at least one scale"
+        )
+
+    if frame_count == 0:
+        raise ValueError(
+            "magnitude must contain at least one frame"
+        )
+
+    if not np.all(np.isfinite(magnitude)):
+        raise ValueError(
+            "magnitude must contain only finite values"
+        )
+
+    if np.any(magnitude < 0.0):
+        minimum_value = float(np.min(magnitude))
+        raise ValueError(
+            "magnitude must contain only non-negative values; "
+            f"minimum value was {minimum_value!r}"
+        )
+
+
+def _validate_robust_scale_normalization_result(
+    source_magnitude: FloatArray,
+    result: RobustScaleNormalization,
+) -> None:
+    """Validate Task 9.1.15 output invariants."""
+    scale_count, frame_count = source_magnitude.shape
+
+    scale_shape = (scale_count,)
+    magnitude_shape = (
+        scale_count,
+        frame_count,
+    )
+
+    if result.magnitude_median.shape != scale_shape:
+        raise RuntimeError(
+            "magnitude_median has invalid shape: "
+            f"expected {scale_shape}, "
+            f"got {result.magnitude_median.shape}"
+        )
+
+    if result.magnitude_mad.shape != scale_shape:
+        raise RuntimeError(
+            "magnitude_mad has invalid shape: "
+            f"expected {scale_shape}, "
+            f"got {result.magnitude_mad.shape}"
+        )
+
+    if result.normalized_magnitude.shape != magnitude_shape:
+        raise RuntimeError(
+            "normalized_magnitude has invalid shape: "
+            f"expected {magnitude_shape}, "
+            f"got {result.normalized_magnitude.shape}"
+        )
+
+    if result.valid_scale_mask.shape != scale_shape:
+        raise RuntimeError(
+            "valid_scale_mask has invalid shape: "
+            f"expected {scale_shape}, "
+            f"got {result.valid_scale_mask.shape}"
+        )
+
+    if result.zero_mad_mask.shape != scale_shape:
+        raise RuntimeError(
+            "zero_mad_mask has invalid shape: "
+            f"expected {scale_shape}, "
+            f"got {result.zero_mad_mask.shape}"
+        )
+
+    if result.magnitude_median.dtype != np.dtype(np.float64):
+        raise RuntimeError(
+            "magnitude_median dtype must be float64"
+        )
+
+    if result.magnitude_mad.dtype != np.dtype(np.float64):
+        raise RuntimeError(
+            "magnitude_mad dtype must be float64"
+        )
+
+    if (
+        result.normalized_magnitude.dtype
+        != np.dtype(np.float64)
+    ):
+        raise RuntimeError(
+            "normalized_magnitude dtype must be float64"
+        )
+
+    if result.valid_scale_mask.dtype != np.dtype(np.bool_):
+        raise RuntimeError(
+            "valid_scale_mask dtype must be bool"
+        )
+
+    if result.zero_mad_mask.dtype != np.dtype(np.bool_):
+        raise RuntimeError(
+            "zero_mad_mask dtype must be bool"
+        )
+
+    if not np.all(np.isfinite(result.magnitude_median)):
+        raise RuntimeError(
+            "magnitude_median contains non-finite values"
+        )
+
+    if not np.all(np.isfinite(result.magnitude_mad)):
+        raise RuntimeError(
+            "magnitude_mad contains non-finite values"
+        )
+
+    if np.any(result.magnitude_mad < 0.0):
+        raise RuntimeError(
+            "magnitude_mad contains negative values"
+        )
+
+    if not np.all(
+        np.isfinite(result.normalized_magnitude)
+    ):
+        raise RuntimeError(
+            "normalized_magnitude contains non-finite values"
+        )
+
+    expected_zero_mad_mask = np.asarray(
+        result.magnitude_mad == 0.0,
+        dtype=np.bool_,
+    )
+
+    if not np.array_equal(
+        result.zero_mad_mask,
+        expected_zero_mad_mask,
+    ):
+        raise RuntimeError(
+            "zero_mad_mask does not match "
+            "magnitude_mad == 0.0"
+        )
+
+    expected_valid_scale_mask = np.logical_not(
+        result.zero_mad_mask
+    )
+
+    if not np.array_equal(
+        result.valid_scale_mask,
+        expected_valid_scale_mask,
+    ):
+        raise RuntimeError(
+            "valid_scale_mask must be the inverse "
+            "of zero_mad_mask"
+        )
+
+    if np.any(result.zero_mad_mask):
+        zero_mad_values = result.normalized_magnitude[
+            result.zero_mad_mask,
+            :,
+        ]
+
+        if not np.all(zero_mad_values == 0.0):
+            raise RuntimeError(
+                "zero-MAD scales must have all-zero "
+                "normalized magnitude"
+            )
+
+    if not np.any(result.valid_scale_mask):
+        return
+
+    valid_normalized = result.normalized_magnitude[
+        result.valid_scale_mask,
+        :,
+    ]
+
+    normalized_median = np.asarray(
+        np.median(
+            valid_normalized,
+            axis=1,
+        ),
+        dtype=np.float64,
+    )
+
+    normalized_mad = np.asarray(
+        np.median(
+            np.abs(
+                valid_normalized
+                - normalized_median[:, None]
+            ),
+            axis=1,
+        ),
+        dtype=np.float64,
+    )
+
+    if not np.allclose(
+        normalized_median,
+        0.0,
+        rtol=1.0e-10,
+        atol=1.0e-12,
+    ):
+        maximum_error = float(
+            np.max(
+                np.abs(normalized_median)
+            )
+        )
+        raise RuntimeError(
+            "normalized median is not approximately zero; "
+            f"maximum error was {maximum_error!r}"
+        )
+
+    if not np.allclose(
+        normalized_mad,
+        1.0,
+        rtol=1.0e-10,
+        atol=1.0e-12,
+    ):
+        maximum_error = float(
+            np.max(
+                np.abs(normalized_mad - 1.0)
+            )
+        )
+        raise RuntimeError(
+            "normalized raw MAD is not approximately one; "
+            f"maximum error was {maximum_error!r}"
+        )
+
+
+#9.1.16
+
+
+@dataclass(frozen=True, slots=True)
+class ScaleChangeEvidence:
+    """Scale-wise temporal change evidence.
+
+    ``change_evidence[s, t]`` is the absolute one-frame backward
+    difference of normalized magnitude for scale ``s`` at frame
+    ``t``.
+
+    Frame zero is always set to zero because no preceding frame is
+    available.
+    """
+
+    change_evidence: FloatArray
+    valid_scale_mask: BoolArray
+    zero_mad_mask: BoolArray
+
+
+def calculate_scale_change_evidence(
+    normalization: RobustScaleNormalization,
+) -> ScaleChangeEvidence:
+    """Calculate one-frame backward absolute differences by scale.
+
+    The input is the result of Task 9.1.15. For each scale ``s`` and
+    frame ``t > 0``, the change evidence is calculated as:
+
+        abs(
+            normalized_magnitude[s, t]
+            - normalized_magnitude[s, t - 1]
+        )
+
+    Frame zero is set to zero. This function does not perform
+    smoothing, thresholding, boolean activity classification or
+    Region-level aggregation.
+
+    Parameters
+    ----------
+    normalization:
+        Valid Task 9.1.15 scale-wise robust normalization result.
+
+    Returns
+    -------
+    ScaleChangeEvidence
+        Non-negative float64 change evidence with the same scale x
+        frame shape as the normalized magnitude.
+
+    Raises
+    ------
+    TypeError
+        If ``normalization`` is not a
+        ``RobustScaleNormalization`` object.
+    ValueError
+        If the input arrays do not satisfy the Task 9.1.15 result
+        contract.
+    RuntimeError
+        If the generated change evidence violates an internal
+        Task 9.1.16 invariant.
+    """
+    _validate_scale_change_input(
+        normalization
+    )
+
+    normalized_magnitude = (
+        normalization.normalized_magnitude
+    )
+
+    change_evidence = np.zeros(
+        normalized_magnitude.shape,
+        dtype=np.float64,
+    )
+
+    if normalized_magnitude.shape[1] > 1:
+        np.subtract(
+            normalized_magnitude[:, 1:],
+            normalized_magnitude[:, :-1],
+            out=change_evidence[:, 1:],
+        )
+
+        np.abs(
+            change_evidence[:, 1:],
+            out=change_evidence[:, 1:],
+        )
+
+    result = ScaleChangeEvidence(
+        change_evidence=change_evidence,
+        valid_scale_mask=np.asarray(
+            normalization.valid_scale_mask,
+            dtype=np.bool_,
+        ).copy(),
+        zero_mad_mask=np.asarray(
+            normalization.zero_mad_mask,
+            dtype=np.bool_,
+        ).copy(),
+    )
+
+    _validate_scale_change_evidence_result(
+        normalization,
+        result,
+    )
+
+    return result
+
+
+def _validate_scale_change_input(
+    normalization: RobustScaleNormalization,
+) -> None:
+    """Validate the Task 9.1.15 result used by Task 9.1.16."""
+    if not isinstance(
+        normalization,
+        RobustScaleNormalization,
+    ):
+        raise TypeError(
+            "normalization must be a "
+            "RobustScaleNormalization; "
+            f"got {type(normalization).__name__}"
+        )
+
+    magnitude_median = normalization.magnitude_median
+    magnitude_mad = normalization.magnitude_mad
+    normalized_magnitude = (
+        normalization.normalized_magnitude
+    )
+    valid_scale_mask = (
+        normalization.valid_scale_mask
+    )
+    zero_mad_mask = normalization.zero_mad_mask
+
+    if not isinstance(
+        magnitude_median,
+        np.ndarray,
+    ):
+        raise ValueError(
+            "magnitude_median must be a numpy.ndarray"
+        )
+
+    if not isinstance(
+        magnitude_mad,
+        np.ndarray,
+    ):
+        raise ValueError(
+            "magnitude_mad must be a numpy.ndarray"
+        )
+
+    if not isinstance(
+        normalized_magnitude,
+        np.ndarray,
+    ):
+        raise ValueError(
+            "normalized_magnitude must be a numpy.ndarray"
+        )
+
+    if not isinstance(
+        valid_scale_mask,
+        np.ndarray,
+    ):
+        raise ValueError(
+            "valid_scale_mask must be a numpy.ndarray"
+        )
+
+    if not isinstance(
+        zero_mad_mask,
+        np.ndarray,
+    ):
+        raise ValueError(
+            "zero_mad_mask must be a numpy.ndarray"
+        )
+
+    if normalized_magnitude.dtype != np.dtype(np.float64):
+        raise ValueError(
+            "normalized_magnitude dtype must be float64; "
+            f"got {normalized_magnitude.dtype}"
+        )
+
+    if normalized_magnitude.ndim != 2:
+        raise ValueError(
+            "normalized_magnitude must have shape "
+            "(scale_count, frame_count); "
+            f"got {normalized_magnitude.shape}"
+        )
+
+    scale_count, frame_count = (
+        normalized_magnitude.shape
+    )
+
+    if scale_count == 0:
+        raise ValueError(
+            "normalized_magnitude must contain "
+            "at least one scale"
+        )
+
+    if frame_count == 0:
+        raise ValueError(
+            "normalized_magnitude must contain "
+            "at least one frame"
+        )
+
+    expected_scale_shape = (scale_count,)
+
+    if magnitude_median.shape != expected_scale_shape:
+        raise ValueError(
+            "magnitude_median has invalid shape: "
+            f"expected {expected_scale_shape}, "
+            f"got {magnitude_median.shape}"
+        )
+
+    if magnitude_mad.shape != expected_scale_shape:
+        raise ValueError(
+            "magnitude_mad has invalid shape: "
+            f"expected {expected_scale_shape}, "
+            f"got {magnitude_mad.shape}"
+        )
+
+    if valid_scale_mask.shape != expected_scale_shape:
+        raise ValueError(
+            "valid_scale_mask has invalid shape: "
+            f"expected {expected_scale_shape}, "
+            f"got {valid_scale_mask.shape}"
+        )
+
+    if zero_mad_mask.shape != expected_scale_shape:
+        raise ValueError(
+            "zero_mad_mask has invalid shape: "
+            f"expected {expected_scale_shape}, "
+            f"got {zero_mad_mask.shape}"
+        )
+
+    if magnitude_median.dtype != np.dtype(np.float64):
+        raise ValueError(
+            "magnitude_median dtype must be float64; "
+            f"got {magnitude_median.dtype}"
+        )
+
+    if magnitude_mad.dtype != np.dtype(np.float64):
+        raise ValueError(
+            "magnitude_mad dtype must be float64; "
+            f"got {magnitude_mad.dtype}"
+        )
+
+    if valid_scale_mask.dtype != np.dtype(np.bool_):
+        raise ValueError(
+            "valid_scale_mask dtype must be bool; "
+            f"got {valid_scale_mask.dtype}"
+        )
+
+    if zero_mad_mask.dtype != np.dtype(np.bool_):
+        raise ValueError(
+            "zero_mad_mask dtype must be bool; "
+            f"got {zero_mad_mask.dtype}"
+        )
+
+    if not np.all(np.isfinite(magnitude_median)):
+        raise ValueError(
+            "magnitude_median contains non-finite values"
+        )
+
+    if not np.all(np.isfinite(magnitude_mad)):
+        raise ValueError(
+            "magnitude_mad contains non-finite values"
+        )
+
+    if np.any(magnitude_mad < 0.0):
+        raise ValueError(
+            "magnitude_mad contains negative values"
+        )
+
+    if not np.all(
+        np.isfinite(normalized_magnitude)
+    ):
+        raise ValueError(
+            "normalized_magnitude contains "
+            "non-finite values"
+        )
+
+    expected_zero_mad_mask = np.asarray(
+        magnitude_mad == 0.0,
+        dtype=np.bool_,
+    )
+
+    if not np.array_equal(
+        zero_mad_mask,
+        expected_zero_mad_mask,
+    ):
+        raise ValueError(
+            "zero_mad_mask does not match "
+            "magnitude_mad == 0.0"
+        )
+
+    if not np.array_equal(
+        valid_scale_mask,
+        np.logical_not(zero_mad_mask),
+    ):
+        raise ValueError(
+            "valid_scale_mask must be the logical "
+            "inverse of zero_mad_mask"
+        )
+
+    if np.any(zero_mad_mask):
+        zero_mad_normalized = normalized_magnitude[
+            zero_mad_mask,
+            :,
+        ]
+
+        if not np.all(zero_mad_normalized == 0.0):
+            raise ValueError(
+                "zero-MAD scales must have all-zero "
+                "normalized magnitude"
+            )
+
+
+def _validate_scale_change_evidence_result(
+    normalization: RobustScaleNormalization,
+    result: ScaleChangeEvidence,
+) -> None:
+    """Validate all Task 9.1.16 output invariants."""
+    normalized_magnitude = (
+        normalization.normalized_magnitude
+    )
+    scale_count, frame_count = (
+        normalized_magnitude.shape
+    )
+
+    expected_magnitude_shape = (
+        scale_count,
+        frame_count,
+    )
+    expected_scale_shape = (
+        scale_count,
+    )
+
+    if result.change_evidence.shape != expected_magnitude_shape:
+        raise RuntimeError(
+            "change_evidence has invalid shape: "
+            f"expected {expected_magnitude_shape}, "
+            f"got {result.change_evidence.shape}"
+        )
+
+    if result.valid_scale_mask.shape != expected_scale_shape:
+        raise RuntimeError(
+            "valid_scale_mask has invalid shape: "
+            f"expected {expected_scale_shape}, "
+            f"got {result.valid_scale_mask.shape}"
+        )
+
+    if result.zero_mad_mask.shape != expected_scale_shape:
+        raise RuntimeError(
+            "zero_mad_mask has invalid shape: "
+            f"expected {expected_scale_shape}, "
+            f"got {result.zero_mad_mask.shape}"
+        )
+
+    if result.change_evidence.dtype != np.dtype(np.float64):
+        raise RuntimeError(
+            "change_evidence dtype must be float64; "
+            f"got {result.change_evidence.dtype}"
+        )
+
+    if result.valid_scale_mask.dtype != np.dtype(np.bool_):
+        raise RuntimeError(
+            "valid_scale_mask dtype must be bool; "
+            f"got {result.valid_scale_mask.dtype}"
+        )
+
+    if result.zero_mad_mask.dtype != np.dtype(np.bool_):
+        raise RuntimeError(
+            "zero_mad_mask dtype must be bool; "
+            f"got {result.zero_mad_mask.dtype}"
+        )
+
+    if not np.all(
+        np.isfinite(result.change_evidence)
+    ):
+        raise RuntimeError(
+            "change_evidence contains non-finite values"
+        )
+
+    if np.any(result.change_evidence < 0.0):
+        raise RuntimeError(
+            "change_evidence contains negative values"
+        )
+
+    if not np.all(
+        result.change_evidence[:, 0] == 0.0
+    ):
+        raise RuntimeError(
+            "change_evidence at frame zero must be zero"
+        )
+
+    if not np.array_equal(
+        result.valid_scale_mask,
+        normalization.valid_scale_mask,
+    ):
+        raise RuntimeError(
+            "output valid_scale_mask does not match "
+            "the normalization result"
+        )
+
+    if not np.array_equal(
+        result.zero_mad_mask,
+        normalization.zero_mad_mask,
+    ):
+        raise RuntimeError(
+            "output zero_mad_mask does not match "
+            "the normalization result"
+        )
+
+    if not np.array_equal(
+        result.valid_scale_mask,
+        np.logical_not(result.zero_mad_mask),
+    ):
+        raise RuntimeError(
+            "valid_scale_mask must be the logical "
+            "inverse of zero_mad_mask"
+        )
+
+    if frame_count > 1:
+        expected_change = np.abs(
+            normalized_magnitude[:, 1:]
+            - normalized_magnitude[:, :-1]
+        )
+
+        if not np.array_equal(
+            result.change_evidence[:, 1:],
+            expected_change,
+        ):
+            maximum_error = float(
+                np.max(
+                    np.abs(
+                        result.change_evidence[:, 1:]
+                        - expected_change
+                    )
+                )
+            )
+            raise RuntimeError(
+                "change_evidence does not match the "
+                "one-frame backward absolute difference; "
+                f"maximum error was {maximum_error!r}"
+            )
+
+    if np.any(result.zero_mad_mask):
+        zero_mad_change = result.change_evidence[
+            result.zero_mad_mask,
+            :,
+        ]
+
+        if not np.all(zero_mad_change == 0.0):
+            raise RuntimeError(
+                "zero-MAD scales must have all-zero "
+                "change evidence"
+            )
