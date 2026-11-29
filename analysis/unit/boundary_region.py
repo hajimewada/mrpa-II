@@ -3144,3 +3144,434 @@ def _validate_scale_change_evidence_result(
                 "zero-MAD scales must have all-zero "
                 "change evidence"
             )
+
+
+DEFAULT_SCALE_CHANGE_THRESHOLD = 1.0
+
+#9.1.17
+@dataclass(frozen=True, slots=True)
+class ScaleChangeThresholdConfig:
+    """Fixed absolute threshold policy for scale change evidence.
+
+    Version 1 uses an absolute threshold of 1.0 in raw-MAD
+    normalized backward-difference units.
+
+    Values equal to the threshold are active. Frame zero, invalid
+    scales and zero-MAD scales remain inactive. Explicit threshold
+    values may be supplied for diagnostics and ablation studies.
+    """
+
+    absolute_threshold: float = (
+        DEFAULT_SCALE_CHANGE_THRESHOLD
+    )
+    threshold_policy: str = "fixed_absolute"
+    comparison: str = "greater_than_or_equal"
+    first_frame_policy: str = "inactive"
+    invalid_scale_policy: str = "inactive"
+    smoothing_policy: str = "none"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.absolute_threshold, bool):
+            raise TypeError(
+                "absolute_threshold must be a real number, "
+                "not bool"
+            )
+
+        try:
+            threshold = float(self.absolute_threshold)
+        except (TypeError, ValueError) as error:
+            raise TypeError(
+                "absolute_threshold must be a real number"
+            ) from error
+
+        if not np.isfinite(threshold):
+            raise ValueError(
+                "absolute_threshold must be finite"
+            )
+
+        if threshold <= 0.0:
+            raise ValueError(
+                "absolute_threshold must be greater than zero; "
+                f"got {threshold!r}"
+            )
+
+        if self.threshold_policy != "fixed_absolute":
+            raise ValueError(
+                "threshold_policy must be "
+                "'fixed_absolute'; "
+                f"got {self.threshold_policy!r}"
+            )
+
+        if self.comparison != "greater_than_or_equal":
+            raise ValueError(
+                "comparison must be "
+                "'greater_than_or_equal'; "
+                f"got {self.comparison!r}"
+            )
+
+        if self.first_frame_policy != "inactive":
+            raise ValueError(
+                "first_frame_policy must be 'inactive'; "
+                f"got {self.first_frame_policy!r}"
+            )
+
+        if self.invalid_scale_policy != "inactive":
+            raise ValueError(
+                "invalid_scale_policy must be 'inactive'; "
+                f"got {self.invalid_scale_policy!r}"
+            )
+
+        if self.smoothing_policy != "none":
+            raise ValueError(
+                "smoothing_policy must be 'none'; "
+                f"got {self.smoothing_policy!r}"
+            )
+
+        object.__setattr__(
+            self,
+            "absolute_threshold",
+            threshold,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ScaleChangeActivity:
+    """Boolean activity mask derived from scale change evidence."""
+
+    change_active: BoolArray
+    absolute_threshold: float
+    valid_scale_mask: BoolArray
+    zero_mad_mask: BoolArray
+
+
+def classify_scale_change_activity(
+    evidence: ScaleChangeEvidence,
+    config: ScaleChangeThresholdConfig,
+) -> ScaleChangeActivity:
+    """Classify scale changes using a fixed absolute threshold.
+
+    Version 1 applies a single absolute threshold to all valid
+    scales and frames. Equality is active.
+
+    Frame zero, invalid scales and zero-MAD scales are always
+    inactive. No smoothing, adaptive thresholding or Region-level
+    aggregation is performed.
+    """
+    _validate_scale_change_activity_input(
+        evidence,
+        config,
+    )
+
+    change_active = np.asarray(
+        evidence.change_evidence
+        >= config.absolute_threshold,
+        dtype=np.bool_,
+    )
+
+    change_active[:, 0] = False
+
+    change_active[
+        np.logical_not(evidence.valid_scale_mask),
+        :,
+    ] = False
+
+    change_active[
+        evidence.zero_mad_mask,
+        :,
+    ] = False
+
+    result = ScaleChangeActivity(
+        change_active=change_active,
+        absolute_threshold=config.absolute_threshold,
+        valid_scale_mask=np.asarray(
+            evidence.valid_scale_mask,
+            dtype=np.bool_,
+        ).copy(),
+        zero_mad_mask=np.asarray(
+            evidence.zero_mad_mask,
+            dtype=np.bool_,
+        ).copy(),
+    )
+
+    _validate_scale_change_activity_result(
+        evidence,
+        config,
+        result,
+    )
+
+    return result
+
+
+def _validate_scale_change_activity_input(
+    evidence: ScaleChangeEvidence,
+    config: ScaleChangeThresholdConfig,
+) -> None:
+    """Validate fixed-threshold activity classification input."""
+    if not isinstance(
+        evidence,
+        ScaleChangeEvidence,
+    ):
+        raise TypeError(
+            "evidence must be a ScaleChangeEvidence; "
+            f"got {type(evidence).__name__}"
+        )
+
+    if not isinstance(
+        config,
+        ScaleChangeThresholdConfig,
+    ):
+        raise TypeError(
+            "config must be a ScaleChangeThresholdConfig; "
+            f"got {type(config).__name__}"
+        )
+
+    change_evidence = evidence.change_evidence
+    valid_scale_mask = evidence.valid_scale_mask
+    zero_mad_mask = evidence.zero_mad_mask
+
+    if not isinstance(
+        change_evidence,
+        np.ndarray,
+    ):
+        raise ValueError(
+            "change_evidence must be a numpy.ndarray"
+        )
+
+    if not isinstance(
+        valid_scale_mask,
+        np.ndarray,
+    ):
+        raise ValueError(
+            "valid_scale_mask must be a numpy.ndarray"
+        )
+
+    if not isinstance(
+        zero_mad_mask,
+        np.ndarray,
+    ):
+        raise ValueError(
+            "zero_mad_mask must be a numpy.ndarray"
+        )
+
+    if change_evidence.dtype != np.dtype(np.float64):
+        raise ValueError(
+            "change_evidence dtype must be float64; "
+            f"got {change_evidence.dtype}"
+        )
+
+    if change_evidence.ndim != 2:
+        raise ValueError(
+            "change_evidence must have shape "
+            "(scale_count, frame_count); "
+            f"got {change_evidence.shape}"
+        )
+
+    scale_count, frame_count = change_evidence.shape
+
+    if scale_count == 0:
+        raise ValueError(
+            "change_evidence must contain "
+            "at least one scale"
+        )
+
+    if frame_count == 0:
+        raise ValueError(
+            "change_evidence must contain "
+            "at least one frame"
+        )
+
+    expected_scale_shape = (scale_count,)
+
+    if valid_scale_mask.shape != expected_scale_shape:
+        raise ValueError(
+            "valid_scale_mask has invalid shape: "
+            f"expected {expected_scale_shape}, "
+            f"got {valid_scale_mask.shape}"
+        )
+
+    if zero_mad_mask.shape != expected_scale_shape:
+        raise ValueError(
+            "zero_mad_mask has invalid shape: "
+            f"expected {expected_scale_shape}, "
+            f"got {zero_mad_mask.shape}"
+        )
+
+    if valid_scale_mask.dtype != np.dtype(np.bool_):
+        raise ValueError(
+            "valid_scale_mask dtype must be bool; "
+            f"got {valid_scale_mask.dtype}"
+        )
+
+    if zero_mad_mask.dtype != np.dtype(np.bool_):
+        raise ValueError(
+            "zero_mad_mask dtype must be bool; "
+            f"got {zero_mad_mask.dtype}"
+        )
+
+    if not np.all(np.isfinite(change_evidence)):
+        raise ValueError(
+            "change_evidence contains non-finite values"
+        )
+
+    if np.any(change_evidence < 0.0):
+        raise ValueError(
+            "change_evidence contains negative values"
+        )
+
+    if not np.all(change_evidence[:, 0] == 0.0):
+        raise ValueError(
+            "change_evidence at frame zero must be zero"
+        )
+
+    if not np.array_equal(
+        valid_scale_mask,
+        np.logical_not(zero_mad_mask),
+    ):
+        raise ValueError(
+            "valid_scale_mask must be the logical "
+            "inverse of zero_mad_mask"
+        )
+
+    if np.any(zero_mad_mask):
+        zero_mad_change = change_evidence[
+            zero_mad_mask,
+            :,
+        ]
+
+        if not np.all(zero_mad_change == 0.0):
+            raise ValueError(
+                "zero-MAD scales must have all-zero "
+                "change evidence"
+            )
+
+
+def _validate_scale_change_activity_result(
+    evidence: ScaleChangeEvidence,
+    config: ScaleChangeThresholdConfig,
+    result: ScaleChangeActivity,
+) -> None:
+    """Validate fixed-threshold activity output invariants."""
+    scale_count, frame_count = (
+        evidence.change_evidence.shape
+    )
+
+    expected_activity_shape = (
+        scale_count,
+        frame_count,
+    )
+    expected_scale_shape = (
+        scale_count,
+    )
+
+    if result.change_active.shape != expected_activity_shape:
+        raise RuntimeError(
+            "change_active has invalid shape: "
+            f"expected {expected_activity_shape}, "
+            f"got {result.change_active.shape}"
+        )
+
+    if result.valid_scale_mask.shape != expected_scale_shape:
+        raise RuntimeError(
+            "valid_scale_mask has invalid shape: "
+            f"expected {expected_scale_shape}, "
+            f"got {result.valid_scale_mask.shape}"
+        )
+
+    if result.zero_mad_mask.shape != expected_scale_shape:
+        raise RuntimeError(
+            "zero_mad_mask has invalid shape: "
+            f"expected {expected_scale_shape}, "
+            f"got {result.zero_mad_mask.shape}"
+        )
+
+    if result.change_active.dtype != np.dtype(np.bool_):
+        raise RuntimeError(
+            "change_active dtype must be bool; "
+            f"got {result.change_active.dtype}"
+        )
+
+    if result.valid_scale_mask.dtype != np.dtype(np.bool_):
+        raise RuntimeError(
+            "valid_scale_mask dtype must be bool; "
+            f"got {result.valid_scale_mask.dtype}"
+        )
+
+    if result.zero_mad_mask.dtype != np.dtype(np.bool_):
+        raise RuntimeError(
+            "zero_mad_mask dtype must be bool; "
+            f"got {result.zero_mad_mask.dtype}"
+        )
+
+    if result.absolute_threshold != config.absolute_threshold:
+        raise RuntimeError(
+            "result threshold does not match config threshold"
+        )
+
+    if not np.all(
+        np.logical_not(result.change_active[:, 0])
+    ):
+        raise RuntimeError(
+            "change_active at frame zero must be false"
+        )
+
+    if not np.array_equal(
+        result.valid_scale_mask,
+        evidence.valid_scale_mask,
+    ):
+        raise RuntimeError(
+            "output valid_scale_mask does not match evidence"
+        )
+
+    if not np.array_equal(
+        result.zero_mad_mask,
+        evidence.zero_mad_mask,
+    ):
+        raise RuntimeError(
+            "output zero_mad_mask does not match evidence"
+        )
+
+    if np.any(result.zero_mad_mask):
+        if np.any(
+            result.change_active[
+                result.zero_mad_mask,
+                :,
+            ]
+        ):
+            raise RuntimeError(
+                "zero-MAD scales must remain inactive"
+            )
+
+    if np.any(
+        result.change_active[
+            np.logical_not(result.valid_scale_mask),
+            :,
+        ]
+    ):
+        raise RuntimeError(
+            "invalid scales must remain inactive"
+        )
+
+    expected_active = np.asarray(
+        evidence.change_evidence
+        >= config.absolute_threshold,
+        dtype=np.bool_,
+    )
+
+    expected_active[:, 0] = False
+    expected_active[
+        np.logical_not(evidence.valid_scale_mask),
+        :,
+    ] = False
+    expected_active[
+        evidence.zero_mad_mask,
+        :,
+    ] = False
+
+    if not np.array_equal(
+        result.change_active,
+        expected_active,
+    ):
+        raise RuntimeError(
+            "change_active does not match the fixed "
+            "absolute threshold policy"
+        )
